@@ -120,6 +120,64 @@ def test_agy_stream_json_terminates_mid_stream_on_max_cost(
     assert tel.error_message is not None and "cost cap" in tel.error_message.lower()
 
 
+def test_agy_stream_json_real_nested_event_schema_and_inclusive_thinking_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BLYTE_EVAL_MAX_COST", raising=False)
+    stub = _write_exec(
+        tmp_path / "real_agy.py",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json
+            print(json.dumps({{"event": "init", "conversation_id": "conv-real", "init": {{"model": "gemini-4-neon-high"}}}}), flush=True)
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-real", "step_index": 1, "state": "DONE", "step_type": "agent_response", "usage": {{"input_tokens": 15437, "output_tokens": 80, "thinking_tokens": 41, "cache_read_tokens": 0, "total_tokens": 15517}}}}}}), flush=True)
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-real", "step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "DONE\\n", "usage": {{"input_tokens": 2171, "output_tokens": 16, "thinking_tokens": 14, "cache_read_tokens": 13380, "total_tokens": 2187}}}}}}), flush=True)
+            print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-real", "status": "SUCCESS", "response": "DONE\\n", "duration_seconds": 5.5, "num_turns": 1, "usage": {{"input_tokens": 17608, "output_tokens": 96, "thinking_tokens": 55, "cache_read_tokens": 13380, "total_tokens": 17704}}}}}}), flush=True)
+            """
+        ),
+    )
+    driver = AgyCliDriver(cli_path=str(stub), model="gemini-4-neon-high")
+    tel = driver.run(_task(tmp_path), tmp_path, timeout_sec=10.0)
+
+    assert tel.success is True
+    assert tel.conversation_id == "conv-real"
+    assert tel.raw_response == "DONE\n"
+    assert tel.duration_seconds == pytest.approx(5.5)
+    assert tel.input_tokens == 17_608
+    assert tel.output_tokens == 41
+    assert tel.thinking_tokens == 55
+    assert tel.cached_input_tokens == 13_380
+    expected_cost = (17_608 * 3.00 + 13_380 * 0.15 + 96 * 15.00) / 1_000_000.0
+    assert tel.cost_usd == pytest.approx(expected_cost)
+
+
+def test_agy_stream_json_real_step_update_enforces_mid_stream_cost_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BLYTE_EVAL_MAX_COST", "0.50")
+    stub = _write_exec(
+        tmp_path / "real_expensive_agy.py",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json, time
+            print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-cap", "step_index": 1, "state": "DONE", "usage": {{"input_tokens": 100000, "output_tokens": 20000, "thinking_tokens": 15000, "cache_read_tokens": 0, "total_tokens": 120000}}}}}}), flush=True)
+            time.sleep(30)
+            """
+        ),
+    )
+    driver = AgyCliDriver(cli_path=str(stub), model="gemini-4-neon-high")
+    tel = driver.run(_task(tmp_path), tmp_path, timeout_sec=15.0)
+
+    assert tel.success is False
+    assert tel.metrics["cost_capped"] is True
+    assert tel.input_tokens == 100_000
+    assert tel.output_tokens == 5_000
+    assert tel.thinking_tokens == 15_000
+    assert tel.cost_usd == pytest.approx((100_000 * 3.00 + 20_000 * 15.00) / 1_000_000.0)
+
+
 def test_blyte_native_resolves_binary_from_path_before_repo_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

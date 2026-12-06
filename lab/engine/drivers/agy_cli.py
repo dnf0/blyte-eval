@@ -61,7 +61,7 @@ def _extract_usage_dict(event: dict[str, Any]) -> Optional[dict[str, Any]]:
     usage = event.get("usage")
     if isinstance(usage, dict):
         return usage
-    for container_key in ("message", "result", "data"):
+    for container_key in ("step_update", "message", "result", "data"):
         nested = event.get(container_key)
         if isinstance(nested, dict) and isinstance(nested.get("usage"), dict):
             return nested["usage"]
@@ -121,6 +121,14 @@ def _parse_usage_tuple(usage: dict[str, Any]) -> tuple[int, int, int, int]:
         )
         or 0
     )
+    total_raw = usage.get("total_tokens", usage.get("totalTokens"))
+    if _is_valid_number(total_raw) and 0 < thinking_tokens <= output_tokens:
+        total_tokens = int(total_raw)
+        if total_tokens in (
+            input_tokens + output_tokens,
+            input_tokens + cached_tokens + output_tokens,
+        ):
+            output_tokens -= thinking_tokens
     return input_tokens, output_tokens, cached_tokens, thinking_tokens
 
 
@@ -145,8 +153,16 @@ class _StreamAccumulator:
 
     def feed(self, event: dict[str, Any]) -> None:
         self.event_count += 1
+        event_type = str(event.get("event") or event.get("type") or "").lower()
+        nested_payload = event.get(event_type) if event_type in ("result", "step_update") else None
+        payload = nested_payload if isinstance(nested_payload, dict) else event
+
         conv_id = (
-            event.get("conversation_id")
+            payload.get("conversation_id")
+            or payload.get("conversationId")
+            or payload.get("session_id")
+            or payload.get("sessionId")
+            or event.get("conversation_id")
             or event.get("conversationId")
             or event.get("session_id")
             or event.get("sessionId")
@@ -154,18 +170,21 @@ class _StreamAccumulator:
         if isinstance(conv_id, str) and conv_id:
             self.conversation_id = conv_id
 
-        event_type = str(event.get("type", "")).lower()
         is_result = event_type == "result" or (
-            not event_type and ("status" in event or "response" in event or "usage" in event)
+            not event_type and ("status" in payload or "response" in payload or "usage" in payload)
         )
         usage_dict = _extract_usage_dict(event)
 
         if is_result:
-            self.final_event = event
+            self.final_event = payload
             if usage_dict is not None:
                 self.final_usage = _parse_usage_tuple(usage_dict)
-            if _is_valid_number(event.get("total_cost_usd")):
+            if _is_valid_number(payload.get("total_cost_usd")):
+                self.final_cost_usd = float(payload["total_cost_usd"])
+            elif _is_valid_number(event.get("total_cost_usd")):
                 self.final_cost_usd = float(event["total_cost_usd"])
+            elif _is_valid_number(payload.get("cost_usd")):
+                self.final_cost_usd = float(payload["cost_usd"])
             elif _is_valid_number(event.get("cost_usd")):
                 self.final_cost_usd = float(event["cost_usd"])
             return
@@ -177,23 +196,34 @@ class _StreamAccumulator:
             self.inc_cached += cache_tok
             self.inc_thinking += think_tok
 
-        if _is_valid_number(event.get("total_cost_usd")):
+        if _is_valid_number(payload.get("total_cost_usd")):
+            self.reported_total_cost = float(payload["total_cost_usd"])
+        elif _is_valid_number(event.get("total_cost_usd")):
             self.reported_total_cost = float(event["total_cost_usd"])
+        elif _is_valid_number(payload.get("cost_usd")):
+            self.inc_cost_usd += float(payload["cost_usd"])
         elif _is_valid_number(event.get("cost_usd")):
             self.inc_cost_usd += float(event["cost_usd"])
 
-        if event_type == "error" or event.get("is_error") is True:
-            err = event.get("error_message") or event.get("error") or event.get("message")
+        if event_type == "error" or payload.get("is_error") is True or event.get("is_error") is True:
+            err = (
+                payload.get("error_message")
+                or payload.get("error")
+                or event.get("error_message")
+                or event.get("error")
+                or payload.get("message")
+                or event.get("message")
+            )
             if err:
                 self.stream_error = str(err)
 
-        for key in ("delta", "response", "text"):
-            val = event.get(key)
+        for key in ("text_delta", "delta", "response", "text"):
+            val = payload.get(key)
             if isinstance(val, str) and val:
                 self.text_fragments.append(val)
                 break
         else:
-            msg = event.get("message")
+            msg = payload.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"]:
                 self.text_fragments.append(msg["content"])
 
