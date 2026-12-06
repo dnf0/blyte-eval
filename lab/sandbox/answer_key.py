@@ -9,8 +9,8 @@ This is a lock on a door, not a vault. The same user can chmod it back, so it is
 not proof against an agent that deliberately sets out to defeat it. What it does
 remove is accidental discovery -- a repo-wide grep or find wandering out of the
 workspace -- which is the realistic failure mode for a cooperative model. When a
-hard guarantee is needed, run the agent inside the container instead
-(lab.sandbox.agent_image), where the path does not exist at all.
+hard guarantee is needed, run the agent inside an isolated container where the
+host tests path is not mounted at all.
 
 Modes are recorded in a state file so a crashed run cannot leave a task
 directory permanently unreadable; the next run restores anything left sealed.

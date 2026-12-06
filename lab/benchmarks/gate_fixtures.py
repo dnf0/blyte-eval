@@ -20,17 +20,14 @@ the gate says done -- scored 11pp BELOW an ungated baseline. See FINDINGS.md 13.
 
 WHAT REPLACED THEM
 ------------------
-`docs/EVALUATION-PHILOSOPHY.md` Invariant 2 allows exactly two sources for a verification
-command, and `lab/engine/adapters/superstate_daemon.py::_derive_gate` chooses between them:
+`docs/EVALUATION-PHILOSOPHY.md` forbids synthetic gate fixtures and answer-key leakage.
+In harness mode (`scripts/paired_run.py --harnesses ...`), the evaluation harness passes
+the task instruction through unmodified and grades the final patch with the sealed held-out
+verifier at `/tests/`. Any internal verification or TDD workflow is owned by the harness
+under test (for example, `blyte[folded,tdd]`), never injected by `blyte-eval`.
 
-  1. The repository's own test runner, when the task ships one that is not the sealed
-     grader -- the broken-on-turn-0 case, where the native suite already discriminates.
-  2. Autonomous TDD, otherwise: `blyte state handoff --tdd` derives a RED/GREEN DAG
-     from the repository inside the engine. The worker authors its own reproduction test;
-     the gate proves it compiles and FAILS, then that it and the existing suite PASS.
-
-Do not reintroduce a fixture table here. If a task cannot be gated by either source, that is
-a fact about the task -- record it rather than papering over it with a hand-written gate.
+Do not reintroduce a fixture table here. If a task cannot be graded by a held-out verifier,
+record it in `UNMEASURABLE_TASKS` rather than papering over it with a hand-written gate.
 """
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+> **Historical Record (pre-2026-09-25):** This ledger records the legacy `superstate` bolt-on / control-plane experiments (`EXP-001` onward, prior to the transition to native harness-vs-harness evaluation). Legacy rows are retained intact for auditability; do not delete withdrawn entries.
+
 # Experiment ledger
 
 **For what the experiments jointly establish, read [FINDINGS.md](FINDINGS.md) first.**

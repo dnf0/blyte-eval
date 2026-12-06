@@ -1,12 +1,13 @@
 """Blind patch extraction and held-out verifier scoring.
 
-Executes uniformly across Vanilla, Superpowers, and Blyte arms.
+Executes uniformly across all harnesses and arms.
 Extracts git diff patches against the task base commit and grades
 using the held-out verification command and verifier/reward.json.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 from dataclasses import dataclass
 import io
 import json
@@ -17,13 +18,10 @@ import tarfile
 from typing import Any, Callable
 
 from lab.engine.void import UNMEASURABLE_PREFIX
+from lab.sandbox.docker_manager import ImageBuildError
 
 logger = logging.getLogger("blyte_eval.extractor")
 
-# Files the harness itself writes into the workspace. They differ by arm
-# (Superpowers installs AGENTS.md and a skills library, Blyte writes plan.md
-# and .agent-state), so leaving them in the diff makes the archived patch an
-# arm-dependent artifact rather than a comparable record of the agent's work.
 HARNESS_ARTIFACTS = (
     "AGENTS.md",
     "GEMINI.md",
@@ -33,10 +31,10 @@ HARNESS_ARTIFACTS = (
     ".agents/",
     "plan.md",
     ".agent-state/",
-    # Bridge script the agy driver writes so the agent can reach the container.
-    # It is harness scaffolding, and the task verifiers record an out-of-scope
-    # signal for files outside the expected fix scope.
     "run-in-container",
+    ".pi/",
+    ".opencode/",
+    "opencode.json",
 )
 
 
@@ -53,6 +51,8 @@ class EvaluationResult:
     state_json_path: Path | None
     failure_reason: str | None = None
     stats: dict[str, Any] | None = None
+    infra_skip: bool = False
+    apply_failed: bool = False
 
 
 def compute_test_metrics(stats: dict[str, Any] | None, passed: bool) -> dict[str, Any]:
@@ -256,29 +256,50 @@ def extract_and_grade(
             arm,
         )
 
-    # 2. Grade. The task's own verifier image is authoritative when it exists:
-    #    it applies model.patch to a pristine /app in a separate container, so the
-    #    agent cannot influence its own grade by editing tests or the workspace.
     verifier_reward: float | None = None
     verifier_stats: dict[str, Any] | None = None
     verifier_ran_held_out = False
+    verifier_infra_reason: str | None = None
+    apply_failed = False
 
     tests_dir = getattr(task, "tests_dir", None)
     is_in_container = getattr(task, "has_verifier_dockerfile", None) is False
 
-    # DeepSWE tasks ship tests/Dockerfile and are graded in a held-out verifier container.
-    # Terminal-bench tasks have has_verifier_dockerfile=False and are graded in-container
-    # by injecting the held-out tests/ directory into /tests at evaluation time.
     if verifier is not None and tests_dir is not None and not is_in_container:
+        declared_net = getattr(task, "verifier_network_mode", None)
+        if declared_net is not None:
+            from lab.engine.runner import resolve_network_mode
+
+            verifier_network_mode = resolve_network_mode(declared_net)
+        else:
+            verifier_network_mode = "none"
+
         try:
-            outcome = verifier.run(task=task, logs_dir=logs_dir)
+            outcome = verifier.run(
+                task=task,
+                logs_dir=logs_dir,
+                network_mode=verifier_network_mode,
+            )
             exit_code = outcome.exit_code
             output_str = outcome.output
             verifier_reward = outcome.reward
             verifier_stats = outcome.stats
             verifier_ran_held_out = True
-            if outcome.crashed:
-                logger.error("Held-out verifier crashed for %s; grading as failure", task_id)
+            apply_failed = bool(getattr(outcome, "apply_failed", False))
+            if getattr(outcome, "crashed", False) or verifier_reward == -1.0:
+                logger.error(
+                    "Held-out verifier crashed for %s; recording as infrastructure skip",
+                    task_id,
+                )
+                verifier_infra_reason = (
+                    f"infrastructure: held-out verifier crashed for {task_id} "
+                    f"(exit_code={exit_code}, reward={verifier_reward})"
+                )
+        except ImageBuildError as err:
+            logger.error("Held-out verifier image build failed for %s: %s", task_id, err)
+            exit_code = 1
+            output_str = f"Held-out verifier image build failed: {err}"
+            verifier_infra_reason = f"infrastructure: verifier image build failed: {err}"
         except Exception as err:
             logger.error("Held-out verifier failed for %s: %s", task_id, err)
             exit_code = 1
@@ -296,17 +317,6 @@ def extract_and_grade(
             except Exception as err:
                 logger.warning("Failed to inject tests into container for %s: %s", task_id, err)
         elif tests_dir is None:
-            # No sealed grader exists for this task. Running `verification_cmd` in the
-            # agent's own container would execute whatever the agent put in tests/ --
-            # the agent would be grading itself, and a pass would mean nothing.
-            #
-            # Measured 2026-09-16: across 55 paired runs, the 7 terminal-bench tasks with
-            # no sealed grader went vanilla 0/7, superstate_mcp 7/7. Superstate's handoff
-            # prompt tells the worker to produce and run a verification command, so it
-            # wrote tests and scored 1.0 on all of them while the baseline wrote none.
-            # That accounted for 7 of the 18 discordant pairs in the headline lift.
-            #
-            # Grade as unmeasurable rather than as a pass or a failure of the agent.
             logger.error(
                 "Task %s ships no held-out tests; refusing to grade it against the agent's "
                 "own tests/ directory. Recorded as unmeasurable.",
@@ -332,10 +342,37 @@ def extract_and_grade(
         if combined_env:
             exec_kwargs["environment"] = combined_env
 
-        try:
-            exec_res = container.exec_run(verification_cmd, workdir="/app", **exec_kwargs)
-        except TypeError:
-            exec_res = container.exec_run(verification_cmd, **exec_kwargs)
+        verifier_timeout_sec = (
+            getattr(task, "verifier_timeout_sec", None)
+            or getattr(task, "timeout_sec", None)
+            or 1800.0
+        )
+
+        def _exec_in_container() -> Any:
+            try:
+                return container.exec_run(verification_cmd, workdir="/app", **exec_kwargs)
+            except TypeError:
+                return container.exec_run(verification_cmd, **exec_kwargs)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(_exec_in_container)
+            try:
+                exec_res = future.result(timeout=verifier_timeout_sec)
+            except (TimeoutError, concurrent.futures.TimeoutError):
+                logger.error(
+                    "In-container verifier timed out after %ss for task=%s; killing container",
+                    verifier_timeout_sec,
+                    task_id,
+                )
+                try:
+                    container.kill()
+                except Exception:
+                    pass
+                exec_res = (
+                    124,
+                    f"Verifier timed out after {verifier_timeout_sec}s".encode("utf-8"),
+                )
+
         if isinstance(exec_res, tuple):
             exit_code, output = exec_res
         else:
@@ -345,15 +382,12 @@ def extract_and_grade(
             output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
         )
 
-    # Persist the verifier's full output: the tail alone rarely explains a failure.
     if recorder is not None:
         recorder.record_verifier_output(output_str)
 
-    # 3. Reward and stats: from the held-out verifier when it ran, else from reward.json or reward.txt.
-    # Preserve full verifier metadata to enable granular test fraction computations.
     reward: float | None = verifier_reward
     stats: dict[str, Any] | None = verifier_stats
-    if not verifier_ran_held_out:
+    if not verifier_ran_held_out and verifier_infra_reason is None:
         verifier_dir = logs_dir / "verifier"
         reward_json_path = verifier_dir / "reward.json"
         reward_txt_path = verifier_dir / "reward.txt"
@@ -363,18 +397,29 @@ def extract_and_grade(
             try:
                 data = json.loads(reward_json_path.read_text(encoding="utf-8"))
                 stats = data
+                apply_failed = bool(data.get("apply_failed", False))
                 if "reward" in data and data["reward"] is not None:
                     reward = float(data["reward"])
+                    if reward == -1.0:
+                        verifier_infra_reason = (
+                            f"infrastructure: in-container verifier crashed for {task_id} (reward=-1.0)"
+                        )
+                        reward = None
             except Exception as err:
                 logger.warning("Failed to parse %s: %s", reward_json_path, err)
         elif reward_txt_path.is_file():
             try:
                 val = float(reward_txt_path.read_text(encoding="utf-8").strip())
-                reward = None if val < 0 else val
+                if val == -1.0:
+                    verifier_infra_reason = (
+                        f"infrastructure: in-container verifier crashed for {task_id} (reward.txt=-1.0)"
+                    )
+                    reward = None
+                else:
+                    reward = None if val < 0 else val
             except Exception as err:
                 logger.warning("Failed to parse %s: %s", reward_txt_path, err)
 
-        # Ingest CTRF summary metrics if stats dictionary is still missing or lacking test counts
         if ctrf_json_path.is_file() and (stats is None or "tests_total" not in stats):
             try:
                 ctrf_data = json.loads(ctrf_json_path.read_text(encoding="utf-8"))
@@ -390,17 +435,14 @@ def extract_and_grade(
             except Exception as err:
                 logger.warning("Failed to parse %s: %s", ctrf_json_path, err)
 
-        # Fallback for tasks running in-container without a held-out tests directory:
-        # When tests_dir is None, no custom verifier script exists to emit reward.json.
-        # If the verification command completed cleanly (exit_code == 0),
-        # reward is 1.0 (PASS); otherwise 0.0 (FAIL).
         if reward is None and tests_dir is None:
             reward = 1.0 if exit_code == 0 else 0.0
 
-    # 4. Strict evaluation gate:
-    # PASS requires exit_code == 0 AND reward is defined AND reward >= 1.0.
-    # Missing reward.json or exit_code != 0 counts as a failure.
-    if exit_code == 0 and reward is not None and reward >= 1.0:
+    infra_skip = verifier_infra_reason is not None
+    if infra_skip:
+        passed = False
+        failure_reason = verifier_infra_reason
+    elif exit_code == 0 and reward is not None and reward >= 1.0:
         passed = True
         failure_reason = None
     else:
@@ -414,7 +456,6 @@ def extract_and_grade(
             reasons.append(f"Reward was {reward} < 1.0")
         failure_reason = f"Verification failed: {', '.join(reasons)}\nOutput: {output_str[-500:]}"
 
-    # 5. Archive state.json if present
     state_json_path: Path | None = None
     if workspace_path is not None:
         source_state = workspace_path / ".agent-state" / "state.json"
@@ -425,12 +466,13 @@ def extract_and_grade(
     actual_patch_path = patch_path if (patch_path and patch_path.is_file()) else None
 
     logger.info(
-        "Evaluation finished for task=%s arm=%s: passed=%s, reward=%s, exit_code=%s",
+        "Evaluation finished for task=%s arm=%s: passed=%s, reward=%s, exit_code=%s, infra_skip=%s",
         task_id,
         arm,
         passed,
         reward,
         exit_code,
+        infra_skip,
     )
 
     return EvaluationResult(
@@ -443,5 +485,7 @@ def extract_and_grade(
         state_json_path=state_json_path,
         failure_reason=failure_reason,
         stats=stats,
+        infra_skip=infra_skip,
+        apply_failed=apply_failed,
     )
 

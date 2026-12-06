@@ -42,6 +42,13 @@ def test_the_canary_compares_harnesses() -> None:
 
 
 def test_the_analysis_scripts_are_kept() -> None:
-    for name in ("effect.py", "analyse_exp080.py", "eval_routing_split.py",
-                 "merge_frontier_results.py", "paired_run.py", "pilot_run.py"):
-        assert (SCRIPTS / name).is_file(), name
+    assert (SCRIPTS / "paired_run.py").is_file()
+    for name in (
+        "effect.py",
+        "analyse_exp080.py",
+        "eval_routing_split.py",
+        "read_budget.py",
+        "guard_activity.py",
+        "gate_precision.py",
+    ):
+        assert (SCRIPTS / "archive" / name).is_file(), name

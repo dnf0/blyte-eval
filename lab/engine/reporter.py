@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from collections import Counter
 import re
+import statistics
 from typing import Any, Dict, List
 
 from lab.engine.budget_policy import RunTelemetry
 from lab.engine.void import is_void, void_kind
+
+FAILURE_MODES = (
+    "passed",
+    "test_failed",
+    "timeout",
+    "cost_capped",
+    "agent_error",
+    "patch_error",
+    "void",
+    "infra_skip",
+)
 
 
 def is_infra_skip(run: Any) -> bool:
@@ -25,6 +37,53 @@ def is_infra_skip(run: Any) -> bool:
     return str(reason).startswith("infrastructure:")
 
 
+def is_void_run(run: Any) -> bool:
+    """Whether a run produced a void/unmeasurable outcome."""
+    if isinstance(run, dict):
+        reason = run.get("failure_reason")
+    else:
+        reason = getattr(run, "failure_reason", None)
+    return is_void(reason)
+
+
+def classify_failure_mode(run: Any) -> str:
+    """Classify a run telemetry record into a structured failure mode."""
+    if is_infra_skip(run):
+        return "infra_skip"
+    if is_void_run(run):
+        return "void"
+    passed = run.get("passed", False) if isinstance(run, dict) else getattr(run, "passed", False)
+    if passed:
+        return "passed"
+    extra = (run.get("extra") if isinstance(run, dict) else getattr(run, "extra", None)) or {}
+    reason = str(
+        (run.get("failure_reason") if isinstance(run, dict) else getattr(run, "failure_reason", None))
+        or ""
+    )
+    lower = reason.lower()
+    if extra.get("cost_capped") or "cost cap" in lower or "cost_capped" in lower or "max-cost" in lower:
+        return "cost_capped"
+    if (
+        extra.get("timed_out")
+        or "timed out" in lower
+        or "timeout" in lower
+        or "budget exhausted" in lower
+        or "exit code 124" in lower
+    ):
+        return "timeout"
+    if (
+        extra.get("apply_failed")
+        or "patch apply" in lower
+        or "failed to apply patch" in lower
+        or "git apply" in lower
+        or "corrupt patch" in lower
+    ):
+        return "patch_error"
+    if extra.get("agent_succeeded") is False or reason.startswith("Agent run failed:"):
+        return "agent_error"
+    return "test_failed"
+
+
 def generate_comparison_summary(
     runs: List[RunTelemetry], human_fail_cost_usd: float = 50.0
 ) -> Dict[str, Dict[str, Any]]:
@@ -39,10 +98,6 @@ def generate_comparison_summary(
         attempted = len(arm_runs)
         infra_runs = [r for r in arm_runs if is_infra_skip(r)]
         active_runs = [r for r in arm_runs if not is_infra_skip(r)]
-        # A run that produced no measurement -- nobody could grade the task, or this arm could
-        # not derive a gate for it -- is not a failure and must leave the denominator. Counting
-        # them made seven canaries read 0/3 when only two tasks could be scored at all
-        # (FINDINGS 13.20). They are reported separately rather than dropped silently.
         void_runs = [r for r in active_runs if is_void(r.failure_reason)]
         scored_runs = [r for r in active_runs if not is_void(r.failure_reason)]
         void = len(void_runs)
@@ -54,6 +109,11 @@ def generate_comparison_summary(
         void_kinds = Counter(void_kind(r.failure_reason) for r in void_runs)
         total_cost = round(sum(r.cost_usd for r in active_runs), 2)
         total_wall_clock_sec = round(sum(r.wall_clock_sec for r in active_runs), 1)
+        median_wall_clock_sec = (
+            round(statistics.median([r.wall_clock_sec for r in active_runs]), 1)
+            if active_runs
+            else 0.0
+        )
         total_extensions = round(sum(r.lease_extensions_earned_sec for r in active_runs), 1)
         total_input_tokens = sum(r.input_tokens for r in active_runs)
         total_output_tokens = sum(r.output_tokens for r in active_runs)
@@ -61,14 +121,16 @@ def generate_comparison_summary(
         input_tokens_per_solve = round(total_input_tokens / passes) if passes > 0 else None
         output_tokens_per_solve = round(total_output_tokens / passes) if passes > 0 else None
 
-        # Value compute (succeeded) vs wasted compute (failed)
         compute_value_usd = round(sum(r.cost_usd for r in active_runs if r.passed), 2)
         compute_wasted_usd = round(sum(r.cost_usd for r in active_runs if not r.passed), 2)
 
-        # Total Cost of Ownership (TCO) with default $50/fail human fallback penalty
         human_remediation_cost_usd = round(failures * human_fail_cost_usd, 2)
         tco_usd = round(total_cost + human_remediation_cost_usd, 2)
         effective_cost_per_solve_usd = round(tco_usd / passes, 2) if passes > 0 else None
+
+        mode_counts = {mode: 0 for mode in FAILURE_MODES}
+        for r in arm_runs:
+            mode_counts[classify_failure_mode(r)] += 1
 
         summary[arm] = {
             "total_tasks": total_tasks,
@@ -82,6 +144,7 @@ def generate_comparison_summary(
             "total_cost_usd": total_cost,
             "cost_per_solve_usd": cost_per_solve,
             "total_wall_clock_sec": total_wall_clock_sec,
+            "median_wall_clock_sec": median_wall_clock_sec,
             "total_lease_extensions_sec": total_extensions,
             "total_input_tokens": total_input_tokens,
             "total_output_tokens": total_output_tokens,
@@ -93,6 +156,7 @@ def generate_comparison_summary(
             "human_remediation_cost_usd": human_remediation_cost_usd,
             "tco_usd": tco_usd,
             "effective_cost_per_solve_usd": effective_cost_per_solve_usd,
+            "failure_modes": mode_counts,
         }
 
     return summary
@@ -102,12 +166,13 @@ def render_summary_table(summary: Dict[str, Dict[str, Any]]) -> str:
     """Render summary as a formatted text table for reports."""
     lines = [
         "| Paradigm Arm | Scored | Passes | Strict Pass Rate | Void | Total Cost ($) | "
-        "Cost/Solve ($) | Wall-clock (m) | Lease Ext (m) | Tokens In/Solve | Tokens Out/Solve |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "Cost/Solve ($) | Med Time (s) | Wall-clock (m) | Lease Ext (m) | Tokens In/Solve | Tokens Out/Solve |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     skipped_notes: list[str] = []
     for arm, stats in summary.items():
         wall_min = round(stats["total_wall_clock_sec"] / 60.0, 1)
+        med_sec = stats.get("median_wall_clock_sec", 0.0)
         ext_min = round(stats["total_lease_extensions_sec"] / 60.0, 1)
         cost_solve = (
             f"${stats['cost_per_solve_usd']}" if stats["cost_per_solve_usd"] is not None else "N/A"
@@ -117,7 +182,7 @@ def render_summary_table(summary: Dict[str, Dict[str, Any]]) -> str:
         lines.append(
             f"| {arm} | {stats['total_tasks']} | {stats['passes']} | {stats['pass_rate_pct']}% | "
             f"{stats.get('void', 0)} | ${stats['total_cost_usd']} | {cost_solve} | "
-            f"{wall_min}m | {ext_min}m | "
+            f"{med_sec}s | {wall_min}m | {ext_min}m | "
             f"{tok_in if tok_in is not None else 'N/A'} | "
             f"{tok_out if tok_out is not None else 'N/A'} |"
         )
@@ -353,4 +418,95 @@ def render_lift_report(runs: List[RunTelemetry], baseline_arm: str = BASELINE_AR
             "Treat any lift smaller than a few tasks as noise; the gained/lost columns "
             "are more informative than the percentage at this n.",
         ]
+    return "\n".join(lines)
+
+
+def render_failure_modes_table(runs: List[RunTelemetry]) -> str:
+    """Render a per-arm/harness failure-mode breakdown table."""
+    if not runs:
+        return "No runs recorded."
+
+    per_arm: Dict[str, Counter[str]] = {}
+    for run in runs:
+        per_arm.setdefault(run.arm, Counter())[classify_failure_mode(run)] += 1
+
+    header = "| Arm / Harness | " + " | ".join(FAILURE_MODES) + " |"
+    sep = "|---|" + "|".join("---:" for _ in FAILURE_MODES) + "|"
+    lines = ["## Failure Modes", "", header, sep]
+    for arm in sorted(per_arm):
+        counts = per_arm[arm]
+        row = " | ".join(str(counts.get(mode, 0)) for mode in FAILURE_MODES)
+        lines.append(f"| {arm} | {row} |")
+    return "\n".join(lines)
+
+
+def render_markdown_report(
+    runs: List[RunTelemetry],
+    *,
+    baseline: str | None = None,
+    model: str | None = None,
+    meta: Dict[str, Any] | None = None,
+) -> str:
+    """Render a self-contained Markdown comparison report for a completed run."""
+    from lab.engine.harnesses import by_harness, compare_harnesses, render_harness_comparison
+
+    is_harness_mode = baseline is not None
+    grouped_runs = by_harness(runs) if is_harness_mode else runs
+    summary = generate_comparison_summary(grouped_runs)
+    paired = compare_harnesses(runs, baseline=baseline) if baseline is not None else {}
+
+    lines = ["# blyte-eval Benchmark Report", ""]
+    if model:
+        lines.append(f"- **Model**: `{model}`")
+    if baseline:
+        lines.append(f"- **Baseline**: `{baseline}`")
+    if meta:
+        for key in ("tasks_count", "repeats", "budget_sec", "max_cost", "max_total_cost"):
+            if meta.get(key) is not None:
+                lines.append(f"- **{key}**: `{meta[key]}`")
+    lines.append("")
+
+    lines.append("## Comparison Summary")
+    lines.append("")
+    lines.append(
+        "| Harness / Arm | Scored | Passed | Pass Rate | Med Time (s) | Total Time (s) | "
+        "Total USD | $/Pass | Gained / Lost vs Baseline | Failure Modes |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
+
+    for name, stats in summary.items():
+        cost_pass = (
+            f"${stats['cost_per_solve_usd']:.2f}"
+            if stats["cost_per_solve_usd"] is not None
+            else "N/A"
+        )
+        if baseline is not None and name == baseline:
+            gl = "baseline"
+        elif name in paired:
+            gl = f"+{paired[name]['gained']} / -{paired[name]['lost']}"
+        else:
+            gl = "-"
+        fm = stats.get("failure_modes", {})
+        non_zero = ", ".join(
+            f"{m}={fm[m]}" for m in FAILURE_MODES if m != "passed" and fm.get(m, 0) > 0
+        ) or "none"
+        lines.append(
+            f"| {name} | {stats['total_tasks']} | {stats['passes']} | "
+            f"{stats['pass_rate_pct']}% | {stats['median_wall_clock_sec']:.1f} | "
+            f"{stats['total_wall_clock_sec']:.1f} | ${stats['total_cost_usd']:.2f} | "
+            f"{cost_pass} | {gl} | {non_zero} |"
+        )
+
+    lines.append("")
+    if baseline is not None:
+        lines.append(render_harness_comparison(runs, baseline=baseline))
+        lines.append("")
+    else:
+        lines.append(render_lift_report(runs))
+        lines.append("")
+
+    lines.append(render_failure_modes_table(grouped_runs))
+    lines.append("")
+    lines.append(render_failure_report(grouped_runs))
+    lines.append("")
     return "\n".join(lines)

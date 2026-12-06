@@ -1,4 +1,4 @@
-"""Tests for Evaluation Arm Adapters: Vanilla and Superpowers."""
+"""Tests for Evaluation Arm Adapters."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pytest
 
 from lab.benchmarks.task_loader import TaskSpec
 from lab.engine.adapters.base import AgentDriver, DriverTelemetry, TaskRunResult
-from lab.engine.adapters.superpowers import SuperpowersAdapter
 from lab.engine.adapters.vanilla import VanillaAdapter
 
 
@@ -101,41 +100,6 @@ def test_vanilla_adapter_cleans_workspace_and_executes(tmp_path: Path) -> None:
     assert driver.calls[0]["prompt"] == "Fix the bug in main.py."
 
 
-def test_superpowers_adapter_installs_guidance_and_handles_approval(tmp_path: Path) -> None:
-    # Driver asks for approval on Turn 1, then completes on Turn 2
-    driver = MockDriver(
-        [
-            DriverTelemetry(
-                success=True,
-                raw_response="Should I proceed with Option 1?",
-                duration_seconds=10.0,
-                input_tokens=200,
-                output_tokens=50,
-                cost_usd=0.002,
-                conversation_id="conv-sp",
-            ),
-            DriverTelemetry(
-                success=True,
-                raw_response="Implementation finished.",
-                duration_seconds=15.0,
-                input_tokens=300,
-                output_tokens=80,
-                cost_usd=0.003,
-                conversation_id="conv-sp",
-            ),
-        ]
-    )
-    adapter = SuperpowersAdapter()
-    result = adapter.execute(tmp_path, _make_dummy_task(tmp_path), driver)
-
-    assert result.harness_name == "superpowers"
-    assert result.success is True
-    assert result.turns == 2
-    assert result.duration_seconds == 25.0
-    assert (tmp_path / "AGENTS.md").exists(), "Superpowers must install AGENTS.md"
-    assert "Proceed with the recommended option" in str(driver.calls[1]["prompt"])
-
-
 def test_budget_hook_extends_budget_mid_run(tmp_path: Path) -> None:
     # A run that earns progress must actually get the extra runway, not merely
     # have it recorded after the fact.
@@ -196,10 +160,7 @@ def test_turn_loop_breaker_reports_failure(tmp_path: Path) -> None:
 
 
 def test_production_turn_caps_do_not_bind_on_ordinary_runs() -> None:
-    # Guard against a future edit quietly turning the loop-breakers back into
-    # budgets that decide evaluation outcomes.
     assert VanillaAdapter().max_turns >= 50
-    assert SuperpowersAdapter().max_turns >= 50
 
 
 def test_recorder_captures_prompts_and_responses(tmp_path: Path) -> None:

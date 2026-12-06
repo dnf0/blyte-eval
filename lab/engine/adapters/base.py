@@ -8,22 +8,24 @@ import logging
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from typing import Any, Callable, Dict, Optional
 
 from lab.benchmarks.task_loader import TaskSpec
 from lab.engine.approval import resolve_next_turn_prompt
+from lab.engine.pricing import read_max_cost
 
 logger = logging.getLogger("blyte_eval.adapters")
 
-# Guidance a repository may already carry. Every arm strips these before applying
-# its own layer, so the three arms start from an identical workspace and the only
-# difference between them is the treatment under test.
 PREEXISTING_GUIDANCE = (
     "AGENTS.md",
     "GEMINI.md",
     "CLAUDE.md",
     ".cursorrules",
     ".windsurfrules",
+    ".pi",
+    ".opencode",
+    "opencode.json",
 )
 
 
@@ -51,14 +53,20 @@ def _hide_from_git(workspace_path: Path, removed: list[str]) -> None:
 
 
 def strip_preexisting_guidance(workspace_path: Path) -> list[str]:
-    """Remove guidance files the task repo ships. Returns what was removed."""
+    """Remove guidance files and directories the task repo ships. Returns what was removed."""
     removed: list[str] = []
-    for filename in PREEXISTING_GUIDANCE:
-        target = workspace_path / filename
-        if target.is_file():
+    for entry in PREEXISTING_GUIDANCE:
+        target = workspace_path / entry
+        if target.is_file() or target.is_symlink():
             try:
                 target.unlink()
-                removed.append(filename)
+                removed.append(entry)
+            except OSError as err:
+                logger.warning("Failed to remove %s: %s", target, err)
+        elif target.is_dir():
+            try:
+                shutil.rmtree(target)
+                removed.append(entry)
             except OSError as err:
                 logger.warning("Failed to remove %s: %s", target, err)
 
@@ -222,17 +230,8 @@ class TurnBasedAdapter(AgentAdapter):
         """Configure or sanitize workspace prior to agent invocation."""
 
     def get_initial_prompt(self, task: TaskSpec) -> str:
-        """Provide initial instruction prompt for the task.
-
-        Baseline arms (vanilla, superpowers) reach the driver through here. The portable
-        discipline rules are appended only when BLYTE_EVAL_GENERIC_RULES=1, so the
-        default measurement still gives the baselines the bare instruction -- and the
-        third experimental leg can ask whether that discipline is portable or only pays
-        off alongside a verification gate. See lab/engine/prompt_contracts.py.
-        """
-        from lab.engine.prompt_contracts import apply_generic_rules
-
-        return apply_generic_rules(task.instruction, self.name)
+        """Provide the bare task instruction prompt."""
+        return task.instruction
 
     def get_provenance(self) -> Dict[str, Any]:
         """Report arm-specific facts about how this run was actually configured."""
@@ -248,10 +247,12 @@ class TurnBasedAdapter(AgentAdapter):
         budget_hook: Optional[BudgetHook] = None,
         recorder: Any = None,
     ) -> TaskRunResult:
-        """Execute task across sequential turns with bounded caps and autonomous approval."""
+        """Execute task across sequential turns with monotonic timeout and cost caps."""
         self.prepare_workspace(workspace_path)
 
         budget = timeout_sec or task.agent_timeout_sec or 3600.0
+        max_cost = read_max_cost()
+        run_start = time.monotonic()
         duration = 0.0
         input_tokens = 0
         output_tokens = 0
@@ -268,11 +269,16 @@ class TurnBasedAdapter(AgentAdapter):
         stream_retries = 0
         metrics: Dict[str, Any] = {}
         for _ in range(self.max_turns):
-            if duration >= budget:
-                error_msg = f"Timed out after {duration:.1f}s (budget: {budget:.1f}s)"
+            elapsed = max(duration, time.monotonic() - run_start)
+            if elapsed >= budget:
+                error_msg = f"Timed out after {elapsed:.1f}s (budget: {budget:.1f}s)"
+                break
+            if max_cost is not None and cost_usd >= max_cost:
+                metrics["cost_capped"] = True
+                error_msg = f"Cost cap exceeded (${cost_usd:.4f} >= ${max_cost:.4f})"
                 break
 
-            turn_timeout = budget - duration
+            turn_timeout = max(0.0, budget - elapsed)
             telemetry = driver.run(
                 task=task,
                 workspace_path=workspace_path,
@@ -298,15 +304,26 @@ class TurnBasedAdapter(AgentAdapter):
             last_response = telemetry.raw_response
             metrics.update(telemetry.metrics)
 
-            # Poll for verifiable progress; the budget may grow mid-run as a result.
             if budget_hook is not None:
                 budget = max(budget, budget_hook())
 
+            if telemetry.metrics.get("cost_capped"):
+                metrics["cost_capped"] = True
+                error_msg = telemetry.error_message or (
+                    f"Cost cap exceeded (${cost_usd:.4f})"
+                )
+                break
+
+            if max_cost is not None and cost_usd >= max_cost:
+                metrics["cost_capped"] = True
+
             if not telemetry.success:
+                elapsed_after = max(duration, time.monotonic() - run_start)
                 if (
                     is_transient_stream_interruption(telemetry.error_message)
                     and stream_retries < self.max_stream_retries
-                    and duration < budget
+                    and elapsed_after < budget
+                    and not metrics.get("cost_capped")
                 ):
                     stream_retries += 1
                     target_desc = (
@@ -321,7 +338,7 @@ class TurnBasedAdapter(AgentAdapter):
                         self.max_stream_retries,
                         telemetry.error_message,
                         target_desc,
-                        budget - duration,
+                        budget - elapsed_after,
                     )
                     if conversation_id is not None:
                         current_prompt = (
@@ -334,15 +351,18 @@ class TurnBasedAdapter(AgentAdapter):
                 error_msg = telemetry.error_message or "Agent turn failed"
                 break
 
-            # Check if agent requires approval or is asking clarifying questions
             next_prompt = resolve_next_turn_prompt(last_response)
             if next_prompt is None:
                 completed_cleanly = True
                 break
 
+            if max_cost is not None and cost_usd >= max_cost:
+                metrics["cost_capped"] = True
+                error_msg = f"Cost cap exceeded (${cost_usd:.4f} >= ${max_cost:.4f})"
+                break
+
             current_prompt = next_prompt
         else:
-            # Exhausted all turns without agent finishing
             if error_msg is None and not completed_cleanly:
                 error_msg = f"Exhausted maximum turns ({self.max_turns}) without completion"
 
