@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,6 @@ import uuid
 
 from lab.benchmarks.task_loader import TaskSpec
 from lab.engine.adapters.base import DriverTelemetry
-from lab.engine.drivers.agy_cli import estimate_cost_usd
 from lab.engine.drivers.blyte_native import (
     CONTAINER_WORKDIR,
     KILL_GRACE_SEC,
@@ -28,6 +28,7 @@ from lab.engine.drivers.blyte_native import (
     read_max_cost,
     run_metrics,
 )
+from lab.engine.pricing import estimate_cost_usd
 
 logger = logging.getLogger("blyte_eval.drivers.blyte_pair")
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -107,7 +108,7 @@ class BlytePairDriver(BlyteNativeDriver):
         """The argv for one task. Never a --gate: runs are ungated, and the sealed grader decides."""
         cmd = [
             str(self.blyte_bin),
-            "--orchestrate",
+            "--converse",
             "--model",
             self.model,
             "--container",
@@ -251,12 +252,18 @@ class BlytePairDriver(BlyteNativeDriver):
         thinking_tokens = int(usage.get("thinking", 0))
 
         frontier_cost = report.get("cost_usd")
-        if frontier_cost is not None and isinstance(frontier_cost, (int, float)):
+        if (
+            isinstance(frontier_cost, (int, float))
+            and not isinstance(frontier_cost, bool)
+            and not math.isnan(frontier_cost)
+        ):
             frontier_cost_usd = float(frontier_cost)
+            cost_source = "report"
         else:
             frontier_cost_usd = estimate_cost_usd(
                 self.model, input_tokens, output_tokens, cached_input_tokens, thinking_tokens
             )
+            cost_source = "estimate"
 
         implementer_cost_usd, dispatches, dispatch_outcomes, implementer_wall_clock_secs = (
             _aggregate_dispatches(run_dispatch_dir)
@@ -266,6 +273,7 @@ class BlytePairDriver(BlyteNativeDriver):
         metrics = run_metrics(report, _text(stdout))
         if killed:
             metrics["clean_exit"] = False
+        metrics["cost_source"] = cost_source
         metrics.update(
             {
                 "frontier_cost_usd": frontier_cost_usd,

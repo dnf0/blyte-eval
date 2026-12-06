@@ -1,6 +1,6 @@
 """Ablation and efficacy benchmark runner.
 
-Executes evaluation arms (Vanilla, Superpowers) against benchmark tasks
+Executes evaluation arms (bare / vanilla) across harnesses against benchmark tasks
 with progress-earned budget leases and strict Docker/disk resource protection.
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -19,7 +20,6 @@ from lab.benchmarks.task_loader import TaskSpec
 from lab.engine.adapters import (
     AgentAdapter,
     AgentDriver,
-    SuperpowersAdapter,
     VanillaAdapter,
 )
 from lab.engine.void import is_void
@@ -43,8 +43,8 @@ logger = logging.getLogger("blyte_eval.runner")
 class GovernorSlotTimeout(RuntimeError):
     """No concurrency slot became free in time: an infrastructure skip, not the agent's result."""
 
-# Spec: every evaluation container is capped at 2.5 CPUs and 4 GB of memory.
 DEFAULT_NANO_CPUS = int(2.5 * 1e9)
+DEFAULT_MEM_LIMIT_GB = 4.0
 DEFAULT_MEM_LIMIT = "4g"
 # Host workspace is bind-mounted at CONTAINER_MOUNT_ROOT. CONTAINER_WORKSPACE (/app)
 # is dynamically symlinked to the active workspace (or worktree) so that agent commands
@@ -67,6 +67,16 @@ def resolve_network_mode(declared: str | None) -> str | None:
     if normalized in {"host", "bridge", "default"}:
         return None if normalized == "default" else normalized
     return declared
+
+
+def resolve_worker_ram_gb(memory_mb: int | None) -> float | None:
+    """Resolve worker RAM footprint in GB, matching paired_run.py sizing."""
+    override = os.environ.get("BLYTE_EVAL_RAM_PER_WORKER_GB")
+    if override:
+        return float(override)
+    if memory_mb:
+        return memory_mb / 1024.0
+    return None
 
 
 class NoDriverConfiguredError(RuntimeError):
@@ -92,6 +102,7 @@ class AblationRunner:
         verifier: Optional[HeldOutVerifier] = None,
         run_stamp: str | None = None,
         keep_workspaces: bool = False,
+        disk_check_interval_sec: float = 300.0,
     ) -> None:
         self.docker_manager = docker_manager or DockerManager(run_stamp=run_stamp)
         if run_stamp and hasattr(self.docker_manager, "run_stamp"):
@@ -104,18 +115,16 @@ class AblationRunner:
         self.mem_limit = mem_limit
         self.verifier = verifier or HeldOutVerifier(docker_manager=self.docker_manager)
         self.keep_workspaces = keep_workspaces
+        self.disk_check_interval_sec = disk_check_interval_sec
         self.answer_key_guard = AnswerKeyGuard()
-        # Docker maintenance is shared state. Pruning while sibling runs hold
-        # containers can tear down resources they are still using, so it is
-        # deferred until no run is in flight.
         self._active_runs = 0
         self._active_lock = threading.Lock()
+        self._disk_check_lock = threading.Lock()
+        self._last_disk_check_monotonic = 0.0
 
     def _get_adapter(self, arm: str) -> AgentAdapter:
         if arm in ("vanilla", "bare"):
             return VanillaAdapter()
-        elif arm == "superpowers":
-            return SuperpowersAdapter()
         raise ValueError(f"Unknown evaluation arm: {arm}")
 
     def run_task(
@@ -140,14 +149,18 @@ class AblationRunner:
         runner): there is deliberately no mock fallback, so a misconfigured run
         fails loudly instead of reporting fabricated telemetry.
         """
-        # 1. Pre-flight disk space safety check. Only the first run in flight may
-        #    prune: the disk check removes stopped containers and unused volumes,
-        #    which is unsafe to do underneath a sibling run.
+        now_mono = time.monotonic()
         with self._active_lock:
             first_in_flight = self._active_runs == 0
+            periodic_due = (
+                self._last_disk_check_monotonic > 0.0
+                and (now_mono - self._last_disk_check_monotonic) >= self.disk_check_interval_sec
+            )
+            should_check_disk = first_in_flight or periodic_due
+            if should_check_disk:
+                self._last_disk_check_monotonic = now_mono
             self._active_runs += 1
 
-        # 2. Configure budget policy: universal progress extensions enabled for all arms
         budget_policy = BudgetPolicy(
             base_timeout_sec=base_budget_sec,
             lease_extension_sec=lease_extension_sec,
@@ -166,8 +179,9 @@ class AblationRunner:
         workspace_dir: Optional[Path] = None
 
         try:
-            if first_in_flight:
-                self.docker_manager.check_disk_space_or_prune(min_free_gb=self.min_free_disk_gb)
+            if should_check_disk:
+                with self._disk_check_lock:
+                    self.docker_manager.check_disk_space_or_prune(min_free_gb=self.min_free_disk_gb)
 
             logger.info(
                 "Starting task '%s' [Arm: %s] (Base budget: %.1fs)", task_id, arm, base_budget_sec
@@ -190,15 +204,10 @@ class AblationRunner:
                         "Pass driver= or default_driver=; the live path has no mock fallback."
                     )
 
-                # Size the slot by what this container will actually reserve, capped
-                # at a reasonable worker slice so multiple sandboxes can run concurrently.
-                task_ram_gb = (
-                    min(task_spec.memory_mb / 1024, 4.0)
-                    if task_spec is not None and task_spec.memory_mb
-                    else None
+                task_ram_gb = resolve_worker_ram_gb(
+                    task_spec.memory_mb if task_spec is not None else None
                 )
 
-                # Full live execution path with container sandbox and grading
                 with self.governor.slot(ram_gb_per_worker=task_ram_gb) as acquired:
                     if not acquired:
                         raise GovernorSlotTimeout(
@@ -338,14 +347,16 @@ class AblationRunner:
                         cost_usd = run_result.cost_usd
                         input_tokens = run_result.input_tokens
                         output_tokens = run_result.output_tokens
-                        # Cause before symptom. When the agent itself failed -- timed
-                        # out, crashed, exhausted its turns -- a low reward is the
-                        # consequence, not the diagnosis. Reporting the grading message
-                        # first made every agent-side failure look like a bad patch.
-                        if run_result.error_message:
-                            # A void run is not an agent failure. Prefixing "Agent run failed:"
-                            # onto an UNGATEABLE outcome is exactly how build-cython-ext read as
-                            # seven task losses instead of seven runs that never started.
+                        grade_infra_skip = bool(getattr(grade_res, "infra_skip", False))
+                        if grade_infra_skip:
+                            passed = False
+                            raw_grade_reason = grade_res.failure_reason or "verifier crashed"
+                            failure_reason = (
+                                raw_grade_reason
+                                if raw_grade_reason.startswith("infrastructure:")
+                                else f"infrastructure: {raw_grade_reason}"
+                            )
+                        elif run_result.error_message:
                             if is_void(run_result.error_message):
                                 failure_reason = run_result.error_message
                             else:
@@ -358,8 +369,6 @@ class AblationRunner:
                             failure_reason = grade_res.failure_reason
                         extra = {
                             "run_id": run_id,
-                            # The two factors of the design: which execution plane
-                            # (harness) and which layer (arm) produced this result.
                             "harness": getattr(active_driver, "harness_name", "unknown"),
                             "model": getattr(active_driver, "harness_model", None),
                             "network_mode": network_mode,
@@ -368,31 +377,27 @@ class AblationRunner:
                             "turns": run_result.turns,
                             "cached_input_tokens": run_result.cached_input_tokens,
                             "thinking_tokens": run_result.thinking_tokens,
-                            # Results before 2026-09-24 priced fresh input + output only.
                             "cost_basis": "fresh+cached+thinking",
                             "agent_succeeded": run_result.success,
                             "reward": grade_res.reward,
                             "test_stats": grade_res.stats,
+                            "apply_failed": bool(getattr(grade_res, "apply_failed", False)),
                             **test_metrics,
                             "patch_path": str(grade_res.patch_path)
                             if grade_res.patch_path
                             else None,
                             "logs_dir": str(logs_dir),
                             "held_out_verifier": active_task.tests_dir is not None,
-                            # Whether the agent's command execution was actually
-                            # confined to the sandbox. A False here means the agent
-                            # had a host shell and could read the held-out tests, so
-                            # the result carries a weaker guarantee than an isolated
-                            # run and must not be compared with one unqualified.
                             "isolated_execution": isolated,
-                            # Held-out tests made unreadable while the agent worked.
                             "answer_key_sealed": [str(p) for p in sealed_paths],
                             **run_result.provenance,
                         }
+                        if grade_infra_skip:
+                            extra["infra_skip"] = True
         except Exception as e:
             is_infra_error = (
-                isinstance(e, (GovernorSlotTimeout, WorkspaceSeedError))
-                or (not agent_started and isinstance(e, (ImageBuildError, DiskSpaceError)))
+                isinstance(e, (GovernorSlotTimeout, WorkspaceSeedError, ImageBuildError))
+                or (not agent_started and isinstance(e, DiskSpaceError))
             )
             if is_infra_error:
                 logger.warning(
@@ -501,15 +506,12 @@ class AblationRunner:
         driver: Optional[AgentDriver] = None,
     ) -> List[RunTelemetry]:
         """Execute a matrix of tasks x arms concurrently using the dynamic governor."""
-        # Concurrency must be sized on the largest container the cohort will start.
-        # Tasks commonly declare 8 GB; sizing on the 4 GB default would overcommit
-        # the host two-to-one and put every timing measurement into swap.
-        declared_ram_gb = [
-            spec.memory_mb / 1024
+        declared_mb = [
+            spec.memory_mb
             for spec in (self._normalize_task(entry)[3] for entry in tasks)
             if spec is not None and spec.memory_mb
         ]
-        cohort_ram_gb = max(declared_ram_gb) if declared_ram_gb else None
+        cohort_ram_gb = resolve_worker_ram_gb(max(declared_mb) if declared_mb else None)
         concurrency = self.governor.calculate_max_concurrency(
             user_max=max_workers, ram_gb_per_worker=cohort_ram_gb
         )

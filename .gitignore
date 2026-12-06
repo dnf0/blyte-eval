@@ -20,13 +20,10 @@ results/offline_review_cache/
 # OS artifacts
 .DS_Store
 
-# Knowledge graph
-graphify-out/*.json
-graphify-out/*.sig
-graphify-out/cache/
-graphify-out/obsidian/
+# Knowledge graph and worktrees
+.wt/
+graphify-out/
 .superpowers/
-graphify-out/20*/
 .worktrees/
 traces/
 
