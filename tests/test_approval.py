@@ -16,17 +16,6 @@ def test_is_waiting_for_user_input_detects_ask_question_tool() -> None:
     assert is_waiting_for_user_input(output) is True
 
 
-def test_is_waiting_for_user_input_detects_superpowers_state_gates() -> None:
-    output = (
-        "<state-evaluation>\n"
-        "State: 1. Idea / Request Received\n"
-        "Required Skill: brainstorming\n"
-        "</state-evaluation>\n"
-        "Here are two design options. Which would you prefer?"
-    )
-    assert is_waiting_for_user_input(output) is True
-
-
 def test_is_waiting_for_user_input_detects_standard_approval_prompts() -> None:
     samples = [
         "How would you like to proceed?",

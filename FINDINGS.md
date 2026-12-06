@@ -1,3 +1,5 @@
+> **Historical Record (pre-2026-09-25):** This document records results from the legacy `superstate` bolt-on / control-plane era (`superstate_mcp`, `superstate_daemon`, `superstate_solo`, etc., retired in #46/#47/#49). Active harness-vs-harness benchmarks (`blyte` vs `agy` and other coding harnesses on current models) are recorded separately from this historical archive.
+
 # What the evaluation establishes
 
 One place for what is true, so it stops being re-derived. Every claim names the experiment

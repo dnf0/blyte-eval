@@ -1,13 +1,10 @@
-.PHONY: sync test parity integration lint clean-docker clean
+.PHONY: sync test integration lint clean-docker clean
 
 sync:
 	uv sync
 
 test:
 	uv run pytest -q tests/
-
-parity:
-	uv run pytest -q tests/test_differential.py
 
 # Integration tests that drive a real Docker daemon. These are where most harness
 # defects have been found; the unit suite passed throughout.

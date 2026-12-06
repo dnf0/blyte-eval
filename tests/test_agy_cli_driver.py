@@ -139,7 +139,8 @@ def test_driver_passes_required_cli_flags(tmp_path: Path) -> None:
     assert "--model" in argv
     assert argv[argv.index("--model") + 1] == "gemini-3.8-flash-high"
     assert "--output-format" in argv
-    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--disable-slash-commands" in argv
     assert "--dangerously-skip-permissions" in argv
     assert "--print" in argv
 

@@ -41,4 +41,4 @@ def test_the_table_shows_split_cost_before_time_and_blanks_without_it() -> None:
     assert "| 3.00 | 1.00 | 4 | 20 | 20 |" in rows["| claude+blyte[g]"]
     assert "| 1.00 |  |  |  | 10 | 10 |" in rows["| blyte"]
     sep = next(line for line in text.splitlines() if line.startswith("|---"))
-    assert sep.count("|") == 14
+    assert sep.count("|") == 16

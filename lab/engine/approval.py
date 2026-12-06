@@ -64,17 +64,9 @@ def is_waiting_for_user_input(response: str) -> bool:
         return False
     lower = resp.lower()
 
-    # 1. Explicit tool invocation or notification that ask_question was called
     if "the `ask_question` tool has been called" in lower or "`ask_question`" in lower:
         return True
 
-    # 2. State evaluations that pause for user review (State 1: Idea or State 2: Plan)
-    if "<state-evaluation>" in lower and "</state-evaluation>" in lower:
-        last_eval = lower.rsplit("<state-evaluation>", 1)[-1].split("</state-evaluation>")[0]
-        if "state: 1" in last_eval or "state: 2" in last_eval:
-            return True
-
-    # 3. Standard approval, confirmation, and planning decision prompts from skills
     if any(sig in lower for sig in APPROVAL_SIGNALS):
         return True
 

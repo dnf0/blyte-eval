@@ -248,6 +248,7 @@ def test_paired_run_help_text() -> None:
 
 
 def test_export_max_cost_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BLYTE_EVAL_MAX_COST", "")
     monkeypatch.delenv("BLYTE_EVAL_MAX_COST", raising=False)
     export_max_cost(2.5)
     assert os.environ.get("BLYTE_EVAL_MAX_COST") == "2.5"
@@ -260,6 +261,7 @@ def test_export_max_cost_helper(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_paired_run_main_exports_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BLYTE_EVAL_MAX_COST", "")
     monkeypatch.delenv("BLYTE_EVAL_MAX_COST", raising=False)
     monkeypatch.setattr(sys, "argv", ["paired_run.py", "--max-cost", "2.5", "--keep-mcp"])
     monkeypatch.setattr("scripts.paired_run._run", lambda args: 0)

@@ -1,12 +1,10 @@
-"""Harness-vs-harness comparison: the evaluation's current question.
+"""Harness-vs-harness comparison on bare tasks, shared model, and sealed graders.
 
-Blyte is a harness in its own right, so the question is no longer "what does a layer add to
-agy" (the arm table in CLAUDE.md, kept for reproducing bolt-on-era results) but "how do harnesses
-compare on the same bare task, model and sealed grader". Every harness runs through the `bare`
-pass-through arm: the task instruction untouched, guidance files stripped, no gate from the
-evaluation. Anything a harness does beyond that (its loop, context strategy, its own gate) is part
-of the harness, and is spelled out in its name, e.g. `blyte[folded,tdd,review]`. The harness was named superstate until 2026-09-24;
-`superstate[...]` is accepted as an alias and builds the same `blyte[...]` harness.
+Every harness runs through the `bare` pass-through arm: the task instruction untouched,
+guidance files stripped, no gate from the evaluation. Anything a harness does beyond that
+(its loop, context strategy, fold budget, or implementer offload) is part of the harness
+and spelled out in its spec, e.g. `blyte[folded]` or `blyte[conversational,fold-budget-16k]`.
+`superstate[...]` is accepted as a compatibility alias for `blyte[...]`.
 """
 
 from __future__ import annotations
@@ -14,11 +12,12 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import re
+import statistics
 from typing import Any, Dict, List, Optional
 
 from lab.engine.budget_policy import RunTelemetry
+from lab.engine.reporter import is_infra_skip, is_void_run
 
-#: The pass-through arm every harness runs under. An alias of the legacy `vanilla` adapter.
 BARE_ARM = "bare"
 
 _SPEC_RE = re.compile(
@@ -34,14 +33,14 @@ class HarnessSpecError(ValueError):
 
 
 def parse_harness_spec(spec: str) -> tuple[str, list[str]]:
-    """Split `blyte[conversational,fold-budget-16k]` into `("blyte", ["conversational", "fold-budget-16k"])` (`superstate[...]` is an alias)."""
+    """Split `blyte[conversational,fold-budget-16k]` into `("blyte", ["conversational", "fold-budget-16k"])`."""
     m = _SPEC_RE.match(spec.strip())
     if not m:
         raise HarnessSpecError(
-            f"not a harness spec: {spec!r} (expected e.g. agy, blyte[folded,tdd,review])"
+            f"not a harness spec: {spec!r} (expected e.g. agy, blyte[folded], blyte[conversational,fold-budget-16k])"
         )
     name = m.group("name")
-    if name == "superstate":  # renamed to blyte on 2026-09-24
+    if name == "superstate":
         name = "blyte"
     opts_raw = m.group("opts") or m.group("opts_colon") or ""
     opts = [o for o in opts_raw.split(",") if o]
@@ -158,14 +157,17 @@ def by_harness(runs: List[RunTelemetry]) -> List[RunTelemetry]:
 def compare_harnesses(runs: List[RunTelemetry], baseline: str) -> Dict[str, Dict[str, Any]]:
     """Pair every harness with `baseline`, task by task.
 
-    Repeats count as a pass rate per task. A task the baseline did not run is excluded, never
-    compared against nothing.
+    Repeats count as a pass rate per task. Infra-skipped and void runs are excluded,
+    consistent with `reporter.py`. A task the baseline did not run is excluded.
     """
     cells: Dict[str, Dict[str, List[RunTelemetry]]] = {}
     for r in runs:
+        if is_infra_skip(r) or is_void_run(r):
+            continue
         cells.setdefault(r.task_id, {}).setdefault(harness_of(r), []).append(r)
 
     out: Dict[str, Dict[str, Any]] = {}
+    task_times: Dict[str, tuple[List[float], List[float]]] = {}
     for by_h in cells.values():
         base = by_h.get(baseline)
         if not base:
@@ -177,6 +179,7 @@ def compare_harnesses(runs: List[RunTelemetry], baseline: str) -> Dict[str, Dict
             if h == baseline:
                 continue
             h_rate = sum(x.passed for x in h_runs) / len(h_runs)
+            h_sec = sum(x.wall_clock_sec for x in h_runs) / len(h_runs)
             e = out.setdefault(
                 h,
                 {
@@ -192,6 +195,8 @@ def compare_harnesses(runs: List[RunTelemetry], baseline: str) -> Dict[str, Dict
                     "dispatches": None,
                     "baseline_seconds": 0.0,
                     "seconds": 0.0,
+                    "baseline_median_seconds": 0.0,
+                    "median_seconds": 0.0,
                 },
             )
             e["tasks"] += 1
@@ -207,7 +212,15 @@ def compare_harnesses(runs: List[RunTelemetry], baseline: str) -> Dict[str, Dict
                     mean_val = sum(vals) / len(vals)
                     e[key] = mean_val if e[key] is None else e[key] + mean_val
             e["baseline_seconds"] += b_sec
-            e["seconds"] += sum(x.wall_clock_sec for x in h_runs) / len(h_runs)
+            e["seconds"] += h_sec
+            b_list, h_list = task_times.setdefault(h, ([], []))
+            b_list.append(b_sec)
+            h_list.append(h_sec)
+
+    for h, (b_list, h_list) in task_times.items():
+        out[h]["baseline_median_seconds"] = round(statistics.median(b_list), 2) if b_list else 0.0
+        out[h]["median_seconds"] = round(statistics.median(h_list), 2) if h_list else 0.0
+
     return out
 
 
@@ -218,8 +231,8 @@ def render_harness_comparison(runs: List[RunTelemetry], baseline: str) -> str:
     lines = [
         f"## Harnesses against `{baseline}` (paired by task; same model, prompt and grader)",
         "",
-        "| Harness | Paired tasks | Baseline passes | Passes | Gained | Lost | Baseline cost ($) | Cost ($) | Frontier cost ($) | Implementer cost ($) | Dispatches | Baseline time (s) | Time (s) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Harness | Paired tasks | Baseline passes | Passes | Gained | Lost | Baseline cost ($) | Cost ($) | Frontier cost ($) | Implementer cost ($) | Dispatches | Baseline time (s) | Time (s) | Baseline med (s) | Med time (s) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for h in sorted(cmp):
         e = cmp[h]
@@ -232,7 +245,8 @@ def render_harness_comparison(runs: List[RunTelemetry], baseline: str) -> str:
             f"| {h} | {e['tasks']} | {e['baseline_passes']:g} | {e['passes']:g} | "
             f"{e['gained']} | {e['lost']} | {e['baseline_cost_usd']:.2f} | {e['cost_usd']:.2f} | "
             f"{frontier} | {implementer} | {dispatches} | "
-            f"{e['baseline_seconds']:.0f} | {e['seconds']:.0f} |"
+            f"{e['baseline_seconds']:.0f} | {e['seconds']:.0f} | "
+            f"{e['baseline_median_seconds']:.0f} | {e['median_seconds']:.0f} |"
         )
     lines += [
         "",

@@ -49,9 +49,7 @@ def find_static_blyte_binary() -> Path | None:
     Returns:
         Path to the static Linux blyte binary if found on the host, otherwise None.
     """
-    # SUPERSTATE_LINUX_BIN: deprecated pre-rename name, still read when BLYTE_LINUX_BIN is unset.
-    env_path = os.environ.get("BLYTE_LINUX_BIN") or os.environ.get("SUPERSTATE_LINUX_BIN")
-    # If explicitly configured in environment, verify it points to an existing file
+    env_path = os.environ.get("BLYTE_LINUX_BIN")
     if env_path:
         p = Path(env_path)
         if p.is_file():
