@@ -44,7 +44,7 @@ def parse_harness_spec(spec: str) -> tuple[str, list[str]]:
         name = "blyte"
     opts_raw = m.group("opts") or m.group("opts_colon") or ""
     opts = [o for o in opts_raw.split(",") if o]
-    if name in ("agy", "claude", "codex"):
+    if name in ("agy", "claude", "codex", "pi", "dsh"):
         if opts:
             raise HarnessSpecError(f"{name} takes no options, got {opts}")
         return name, opts
@@ -70,7 +70,7 @@ def parse_harness_spec(spec: str) -> tuple[str, list[str]]:
             raise HarnessSpecError(f"choose one fold budget, got {budgets}")
         return name, opts
     raise HarnessSpecError(
-        f"unknown harness {name!r}; known: agy, claude, claude+blyte, codex, codex+blyte, blyte+blyte, blyte (alias: superstate)"
+        f"unknown harness {name!r}; known: agy, claude, claude+blyte, codex, codex+blyte, blyte+blyte, blyte (alias: superstate), pi, dsh"
     )
 
 
@@ -133,6 +133,14 @@ def build_harness(
             implementer_model=opts[0] if name == "codex+blyte" else None,
             report_dir=report_dir,
         )
+    if name == "pi":
+        from lab.engine.drivers.pi_cli import PiCliDriver
+
+        return PiCliDriver(model=model)
+    if name == "dsh":
+        from lab.engine.drivers.dsh_cli import DshCliDriver
+
+        return DshCliDriver(model=model)
     from lab.engine.drivers.blyte_native import BlyteNativeDriver
 
     return BlyteNativeDriver(

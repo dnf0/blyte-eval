@@ -20,7 +20,7 @@ MODEL_PRICING: dict[str, tuple[float, float, float]] = {
 }
 
 PROVIDER_PREFIXES = ("google-vertex/", "vertex/", "google/")
-EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+EFFORT_SUFFIXES = ("-off", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max")
 
 
 def base_model_name(model: str) -> str:
