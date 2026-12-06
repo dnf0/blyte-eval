@@ -316,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--harnesses",
         nargs="+",
         default=None,
-        help="Harness comparison on bare instruction (e.g. --harnesses agy blyte[folded])",
+        help="Harness comparison on bare instruction (e.g. --harnesses agy blyte[folded] pi dsh)",
     )
     ap.add_argument(
         "--model",
