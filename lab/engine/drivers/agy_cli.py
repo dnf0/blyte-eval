@@ -122,7 +122,12 @@ def _parse_usage_tuple(usage: dict[str, Any]) -> tuple[int, int, int, int]:
         or 0
     )
     total_raw = usage.get("total_tokens", usage.get("totalTokens"))
-    if _is_valid_number(total_raw) and 0 < thinking_tokens <= output_tokens:
+    if (
+        isinstance(total_raw, (int, float))
+        and not isinstance(total_raw, bool)
+        and math.isfinite(float(total_raw))
+        and 0 < thinking_tokens <= output_tokens
+    ):
         total_tokens = int(total_raw)
         if total_tokens in (
             input_tokens + output_tokens,
