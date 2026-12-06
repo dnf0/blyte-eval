@@ -2,7 +2,7 @@
 
 An independent evaluation lab for comparing coding-agent harnesses head-to-head on real open-source repositories.
 
-The question it answers: holding the model, the task, and the sealed grader fixed, what does the harness change? It pairs harnesses such as [blyte](https://github.com/climate-x-org/blyte), `agy`, and `claude` on identical repository tasks and scores only the final patch against held-out maintainer test suites.
+The question it answers: holding the model, the task, and the sealed grader fixed, what does the harness change? It pairs harnesses such as [blyte](https://github.com/dnf0/blyte), `agy`, and `claude` on identical repository tasks and scores only the final patch against held-out maintainer test suites.
 
 Historical control-plane / bolt-on era results (`superstate_mcp`, `superstate_daemon`, etc., pre-2026-09-25) are preserved in `results/`, `FINDINGS.md`, `EXPERIMENTS.md`, `docs/archive/`, and `scripts/archive/`.
 
