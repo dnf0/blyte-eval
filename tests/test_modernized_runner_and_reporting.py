@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 import time
@@ -450,8 +451,10 @@ def test_jsonl_ledger_resume_no_lease_extensions_max_total_cost_and_md_report(
 
     tasks = [_task(tmp_path, "t1"), _task(tmp_path, "t2"), _task(tmp_path, "t3")]
     executed: list[tuple[str, float]] = []
+    real_run_task_sig = inspect.signature(AblationRunner.run_task)
 
     def _fake_run_task(self: Any, **kwargs: Any) -> RunTelemetry:
+        real_run_task_sig.bind(self, **kwargs)
         executed.append((kwargs["task_id"], kwargs["lease_extension_sec"]))
         return _tel(
             kwargs["task_id"],

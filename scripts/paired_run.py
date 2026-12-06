@@ -809,7 +809,6 @@ def _run(args: argparse.Namespace) -> int:
                 lease_extension_sec=lease_extension_sec,
                 task_spec=t,
                 driver=drv,
-                max_cost_usd=args.max_cost,
             )
             tel.extra["repeat"] = r
             if harness_mode:
