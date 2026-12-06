@@ -199,7 +199,7 @@ def test_driver_argv_contains_flags_and_no_gate(tmp_path: Path) -> None:
     argv = calls[0]["argv"]
     env = calls[0]["env"]
 
-    assert "--orchestrate" in argv
+    assert "--converse" in argv
     assert "--dispatch-cmd" in argv
     cmd_idx = argv.index("--dispatch-cmd")
     assert f"{sys.executable} -m lab.engine.drivers.dispatch_hook" in argv[cmd_idx + 1]

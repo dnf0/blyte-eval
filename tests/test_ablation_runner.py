@@ -587,7 +587,7 @@ def test_guard_activity_and_read_budget_find_archived_log(
 ) -> None:
     import sys
 
-    from scripts import guard_activity, read_budget
+    from scripts.archive import guard_activity, read_budget
 
     logs_dir = tmp_path / "logs"
     artifacts_dir = logs_dir / "artifacts"

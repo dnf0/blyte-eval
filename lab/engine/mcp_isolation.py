@@ -3,28 +3,19 @@
 WHY
 ---
 Every `agy` invocation loads the schemas of every globally-enabled MCP server before it reads
-a single line of the task. Measured 2026-09-21 (FINDINGS 13.17): a turn that replies "pong"
-and does nothing else costs **24,222 fresh input tokens**, of which **13,288 is MCP tool
-schemas** -- 55% -- for `github`, `notion` and `slack`, which no benchmark task touches. It
-also costs wall clock: 17.2s against 1.7s.
-
-`superstate` is kept only for the legacy bolt-on arms: the `superstate_mcp` arms are Condition B
-and talk to it over stdio, so removing it would change what is under test. A harness comparison
-(`paired_run.py --harnesses`) keeps nothing: there the `superstate` server is ambient overhead
-on agy (~13K tokens a call) that no harness under test uses (`servers_to_keep`).
+a single line of the task. Benchmark tasks do not use external MCP servers such as `github`,
+`notion`, or `slack`, so loading them adds ambient prompt overhead and latency.
 
 WHY IT IS DONE HERE RATHER THAN BY HAND
 ---------------------------------------
-`agy` has no per-invocation flag for this -- the full flag list has nothing for tools or MCP --
-so it is global state, and CLAUDE.md's standing warning is that a crashed run leaves the
-servers disabled. Two consequences shape this module:
+`agy` has no per-invocation flag for this, so isolation operates on the user config file:
 
 * **The original is renamed, never copied.** That file holds live API credentials. Copying it
   would put a second copy of those secrets somewhere; renaming moves the same inode and
   preserves its permissions exactly.
 * **It self-heals on entry.** If a previous run died before restoring, the stashed original is
-  still on disk next to the config, and the next run puts it back before doing anything else.
-  A crash therefore costs one run's isolation, never the user's working setup.
+  still on disk next to the config (including legacy `.json.superstate-eval-stash` files), and
+  the next run puts it back before doing anything else.
 """
 
 from __future__ import annotations
@@ -39,32 +30,45 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 MCP_CONFIG = Path.home() / ".gemini" / "config" / "mcp_config.json"
-STASH = MCP_CONFIG.with_suffix(".json.superstate-eval-stash")
+STASH = MCP_CONFIG.with_suffix(".json.blyte-eval-stash")
 
-#: Servers kept during a run. `superstate` is the arm under test, not ambient overhead.
-KEEP_BY_DEFAULT = frozenset({"superstate"})
+KEEP_BY_DEFAULT: frozenset[str] = frozenset()
 
 
-def servers_to_keep(harness_mode: bool) -> frozenset[str]:
-    """Servers to keep for a run: none when comparing harnesses, `superstate` for legacy arms."""
-    return frozenset() if harness_mode else KEEP_BY_DEFAULT
+def servers_to_keep(harness_mode: bool = True) -> frozenset[str]:
+    """Servers to keep for a run: none by default."""
+    del harness_mode
+    return KEEP_BY_DEFAULT
+
+
+def _legacy_stash_path() -> Path:
+    return MCP_CONFIG.with_suffix(".json.superstate-eval-stash")
 
 
 def _restore(reason: str) -> bool:
     """Put the stashed original back. Idempotent; safe to call when nothing is stashed."""
-    if not STASH.exists():
-        return False
-    try:
-        os.replace(STASH, MCP_CONFIG)
-        logger.info("MCP config restored (%s)", reason)
-        return True
-    except OSError as e:
-        # Loud, because the user's interactive setup is now degraded until they fix it.
-        logger.error(
-            "COULD NOT RESTORE MCP CONFIG: %s. The original is at %s -- "
-            "move it back to %s to restore your MCP servers.", e, STASH, MCP_CONFIG
-        )
-        return False
+    candidates = [STASH]
+    legacy = _legacy_stash_path()
+    if legacy != STASH:
+        candidates.append(legacy)
+
+    for stash_path in candidates:
+        if not stash_path.exists():
+            continue
+        try:
+            os.replace(stash_path, MCP_CONFIG)
+            logger.info("MCP config restored (%s)", reason)
+            return True
+        except OSError as e:
+            logger.error(
+                "COULD NOT RESTORE MCP CONFIG: %s. The original is at %s -- "
+                "move it back to %s to restore your MCP servers.",
+                e,
+                stash_path,
+                MCP_CONFIG,
+            )
+            return False
+    return False
 
 
 @contextlib.contextmanager
@@ -73,16 +77,14 @@ def stripped_mcp_servers(keep: frozenset[str] = KEEP_BY_DEFAULT, enabled: bool =
 
     Yields the list of server names that were stripped (empty if isolation did not apply).
     Never raises on failure: a run with the servers still loaded is more expensive but still
-    valid, and every arm in a run is affected identically, so it is not a confound. It warns
+    valid, and every harness in a run is affected identically, so it is not a confound. It warns
     instead, and the caller records the outcome in provenance.
     """
     if not enabled:
         yield []
         return
 
-    # Self-heal first: a previous run may have died before restoring.
-    if _restore("recovering from an earlier run that did not clean up"):
-        pass
+    _restore("recovering from an earlier run that did not clean up")
 
     if not MCP_CONFIG.is_file():
         logger.info("no MCP config at %s; nothing to strip", MCP_CONFIG)
@@ -99,13 +101,13 @@ def stripped_mcp_servers(keep: frozenset[str] = KEEP_BY_DEFAULT, enabled: bool =
         filtered = dict(original)
         filtered["mcpServers"] = {n: c for n, c in servers.items() if n in keep}
 
-        # Rename, never copy: the original holds live credentials.
         os.replace(MCP_CONFIG, STASH)
         MCP_CONFIG.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
         MCP_CONFIG.chmod(0o644)
         logger.info(
-            "MCP servers stripped for this run: %s (kept: %s). ~13,288 tokens/invocation.",
-            ", ".join(stripped), ", ".join(sorted(keep)) or "none",
+            "MCP servers stripped for this run: %s (kept: %s).",
+            ", ".join(stripped),
+            ", ".join(sorted(keep)) or "none",
         )
     except Exception as e:
         logger.warning("could not strip MCP servers (%s); the run continues with them loaded", e)

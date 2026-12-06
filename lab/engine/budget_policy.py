@@ -70,4 +70,26 @@ class RunTelemetry:
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        from lab.engine.reporter import classify_failure_mode
+
+        data = asdict(self)
+        data["failure_mode"] = classify_failure_mode(self)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RunTelemetry":
+        """Reconstruct a RunTelemetry instance from a serialized dict."""
+        return cls(
+            task_id=str(data["task_id"]),
+            arm=str(data["arm"]),
+            passed=bool(data.get("passed", False)),
+            wall_clock_sec=float(data.get("wall_clock_sec", 0.0)),
+            cost_usd=float(data.get("cost_usd", 0.0)),
+            input_tokens=int(data.get("input_tokens", 0)),
+            output_tokens=int(data.get("output_tokens", 0)),
+            milestones_completed=int(data.get("milestones_completed", 0)),
+            lease_extensions_earned_sec=float(data.get("lease_extensions_earned_sec", 0.0)),
+            total_granted_budget_sec=float(data.get("total_granted_budget_sec", 0.0)),
+            failure_reason=data.get("failure_reason"),
+            extra=dict(data.get("extra") or {}),
+        )

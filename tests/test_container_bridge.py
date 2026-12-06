@@ -1,8 +1,7 @@
-"""Tests for container bridge script generation and transparent shunting.
+"""Tests for plain `docker exec` container bridge script generation.
 
-Validates that `./run-in-container` correctly routes commands through `blyte shunt`
-when available and enabled, falls back gracefully when disabled or absent, and faithfully
-preserves exit codes and stdin streaming.
+Validates that `./run-in-container` forwards directly to `docker exec -i -w /app`
+without shunting through `blyte`, and preserves exit codes and stdin streaming.
 """
 
 from __future__ import annotations
@@ -25,11 +24,7 @@ class FakeContainer:
 
 
 def _create_fake_docker(bin_dir: Path) -> Path:
-    """Create a mock docker executable simulating docker exec forwarding.
-
-    Strips docker exec flags (-i, -w <dir>, and container_id) and directly
-    executes the underlying command to simulate container execution locally.
-    """
+    """Create a mock docker executable simulating docker exec forwarding."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     docker_bin = bin_dir / "docker"
     docker_bin.write_text(
@@ -46,7 +41,6 @@ def _create_fake_docker(bin_dir: Path) -> Path:
         "                shift 2\n"
         "                ;;\n"
         "            *)\n"
-        "                # Container ID parameter\n"
         "                shift\n"
         "                break\n"
         "                ;;\n"
@@ -62,23 +56,14 @@ def _create_fake_docker(bin_dir: Path) -> Path:
 
 
 def _create_fake_blyte(bin_dir: Path, log_file: Path) -> Path:
-    """Create a mock blyte executable that logs its arguments and forwards the command."""
+    """Create a mock blyte executable that records any unexpected invocation."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     blyte_bin = bin_dir / "blyte"
     blyte_bin.write_text(
         "#!/usr/bin/env bash\n"
         "set -eu\n"
         f'echo "$@" >> "{log_file}"\n'
-        'if [ "${1:-}" = "shunt" ]; then\n'
-        "    shift\n"
-        '    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do\n'
-        "        shift\n"
-        "    done\n"
-        '    if [ "${1:-}" = "--" ]; then\n'
-        "        shift\n"
-        "    fi\n"
-        "fi\n"
-        'exec "$@"\n',
+        "exit 99\n",
         encoding="utf-8",
     )
     current_mode = blyte_bin.stat().st_mode
@@ -86,56 +71,47 @@ def _create_fake_blyte(bin_dir: Path, log_file: Path) -> Path:
     return blyte_bin
 
 
-def test_setup_container_bridge_generates_shunting_script(tmp_path: Path) -> None:
-    """Ensure _setup_container_bridge generates run-in-container with shunt check and permissions."""
+def test_setup_container_bridge_generates_plain_docker_exec_script(tmp_path: Path) -> None:
+    """Ensure _setup_container_bridge emits plain docker exec without blyte shunt."""
     driver = AgyCliDriver(cli_path=sys.executable)
-    container = FakeContainer("cnt-shunting-42")
+    container = FakeContainer("cnt-plain-42")
 
-    # Generate the container bridge script in the temporary workspace
     driver._setup_container_bridge(workspace_path=tmp_path, container=container)
 
     script_path = tmp_path / "run-in-container"
     assert script_path.is_file(), "run-in-container script must be created"
 
-    # Verify executable permissions
     mode = script_path.stat().st_mode
-    assert mode & stat.S_IXUSR, "Script must be user-executable"
-    assert mode & stat.S_IXGRP, "Script must be group-executable"
-    assert mode & stat.S_IXOTH, "Script must be other-executable"
+    assert mode & stat.S_IXUSR
+    assert mode & stat.S_IXGRP
+    assert mode & stat.S_IXOTH
 
     content = script_path.read_text(encoding="utf-8")
-
-    # Verify transparent shunting logic and flags
     assert "set -o pipefail" in content
-    assert 'if [ "${BLYTE_SHUNT_ENABLED:-1}" = "1" ] && command -v blyte >/dev/null 2>&1;' in content
-    assert 'exec blyte shunt --threshold-lines 50 -- docker exec -i -w /app "cnt-shunting-42" "$@"' in content
-    assert 'exec docker exec -i -w /app "cnt-shunting-42" "$@"' in content
+    assert 'exec docker exec -i -w /app "cnt-plain-42" "$@"' in content
+    assert "blyte" not in content
+    assert "shunt" not in content
 
 
-def test_container_bridge_preserves_exit_code_and_fallback(tmp_path: Path) -> None:
-    """Ensure non-zero exit codes are preserved through the bridge when shunting is disabled."""
+def test_container_bridge_preserves_exit_code(tmp_path: Path) -> None:
+    """Ensure non-zero exit codes are preserved through the container bridge."""
     driver = AgyCliDriver(cli_path=sys.executable)
-    container = FakeContainer("cnt-fallback-99")
+    container = FakeContainer("cnt-exit-99")
     driver._setup_container_bridge(workspace_path=tmp_path, container=container)
 
     script_path = tmp_path / "run-in-container"
-
-    # Set up fake docker on PATH so the script executes without real docker
     bin_dir = tmp_path / "bin"
     _create_fake_docker(bin_dir)
 
     test_env = os.environ.copy()
     test_env["PATH"] = f"{bin_dir}:{test_env.get('PATH', '')}"
-    test_env["BLYTE_SHUNT_ENABLED"] = "0"
 
-    # Execute a command that exits with code 42
     result = subprocess.run(
         [str(script_path), "bash", "-c", "exit 42"],
         env=test_env,
         capture_output=True,
     )
-
-    assert result.returncode == 42, f"Expected returncode 42, got {result.returncode}"
+    assert result.returncode == 42
 
 
 def test_container_bridge_preserves_stdin_piping(tmp_path: Path) -> None:
@@ -145,18 +121,13 @@ def test_container_bridge_preserves_stdin_piping(tmp_path: Path) -> None:
     driver._setup_container_bridge(workspace_path=tmp_path, container=container)
 
     script_path = tmp_path / "run-in-container"
-
-    # Set up fake docker on PATH
     bin_dir = tmp_path / "bin"
     _create_fake_docker(bin_dir)
 
     test_env = os.environ.copy()
     test_env["PATH"] = f"{bin_dir}:{test_env.get('PATH', '')}"
-    test_env["BLYTE_SHUNT_ENABLED"] = "0"
 
     stdin_payload = "first line\nsecond line\nthird line with special chars: $*!@\n"
-
-    # Run sh -s receiving commands via stdin
     result = subprocess.run(
         [str(script_path), "sh", "-s"],
         input=f"cat <<'EOF'\n{stdin_payload}EOF\n",
@@ -164,20 +135,17 @@ def test_container_bridge_preserves_stdin_piping(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
     )
-
     assert result.returncode == 0
     assert stdin_payload in result.stdout
 
 
-def test_container_bridge_routes_through_blyte_shunt_when_available(tmp_path: Path) -> None:
-    """Verify that when blyte is present and shunting enabled, blyte shunt is invoked."""
+def test_container_bridge_does_not_invoke_blyte_even_when_on_path(tmp_path: Path) -> None:
+    """Verify blyte on PATH is never invoked by the agy container bridge."""
     driver = AgyCliDriver(cli_path=sys.executable)
     container = FakeContainer("cnt-routed-77")
     driver._setup_container_bridge(workspace_path=tmp_path, container=container)
 
     script_path = tmp_path / "run-in-container"
-
-    # Set up fake docker and fake blyte on PATH
     bin_dir = tmp_path / "bin"
     _create_fake_docker(bin_dir)
     log_file = tmp_path / "blyte.log"
@@ -185,7 +153,6 @@ def test_container_bridge_routes_through_blyte_shunt_when_available(tmp_path: Pa
 
     test_env = os.environ.copy()
     test_env["PATH"] = f"{bin_dir}:{test_env.get('PATH', '')}"
-    test_env["BLYTE_SHUNT_ENABLED"] = "1"
 
     result = subprocess.run(
         [str(script_path), "echo", "executed inside container"],
@@ -196,7 +163,4 @@ def test_container_bridge_routes_through_blyte_shunt_when_available(tmp_path: Pa
 
     assert result.returncode == 0
     assert "executed inside container" in result.stdout.strip()
-
-    # Verify blyte shunt was called with correct parameters
-    log_content = log_file.read_text(encoding="utf-8")
-    assert "shunt --threshold-lines 50 -- docker exec -i -w /app cnt-routed-77 echo executed inside container" in log_content
+    assert not log_file.exists()

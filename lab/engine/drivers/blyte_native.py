@@ -27,7 +27,7 @@ import uuid
 
 from lab.benchmarks.task_loader import TaskSpec
 from lab.engine.adapters.base import AgentDriver, DriverTelemetry
-from lab.engine.drivers.agy_cli import estimate_cost_usd
+from lab.engine.pricing import estimate_cost_usd, read_max_cost
 
 logger = logging.getLogger("blyte_eval.drivers.blyte_native")
 
@@ -57,20 +57,35 @@ BLYTE_BUILDS = (
 
 
 def _resolve_binary() -> Path:
-    """The `blyte` binary: BLYTE_BIN, else SUPERSTATE_BIN (deprecated pre-rename name, still read
-    for older commands), else the newest build. Kept apart from the legacy state engine's
-    resolution, which needs pre-rename `superstate` builds (its subcommands no longer exist in `blyte`)."""
-    for var in ("BLYTE_BIN", "SUPERSTATE_BIN"):  # SUPERSTATE_BIN: deprecated fallback
-        env_path = os.environ.get(var)
-        if env_path and Path(env_path).is_file():
-            return Path(env_path)
+    """Resolve the `blyte` binary: BLYTE_BIN, else PATH (`shutil.which`), else newest local build."""
+    env_path = os.environ.get("BLYTE_BIN")
+    if env_path and Path(env_path).is_file():
+        return Path(env_path)
+    which_bin = shutil.which("blyte")
+    if which_bin and Path(which_bin).is_file():
+        return Path(which_bin)
     existing = [c for c in BLYTE_BUILDS if c.is_file()]
     if not existing:
         raise BlyteNativeDriverError(
-            "No blyte binary found. Build it (`cargo build --release` in the blyte repo) "
-            "or set BLYTE_BIN."
+            "No blyte binary found. Install `blyte` on PATH, build it "
+            "(`cargo build --release` in the blyte repo), or set BLYTE_BIN."
         )
     return max(existing, key=lambda c: c.stat().st_mtime)
+
+
+def _has_blyte_credentials() -> bool:
+    """Return True if API key, Vertex ADC env vars, or ~/.config/blyte/env is present."""
+    if any(
+        os.environ.get(var)
+        for var in (
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+        )
+    ):
+        return True
+    return (Path.home() / ".config" / "blyte" / "env").is_file()
 
 
 def _tail(text: Optional[str | bytes], limit: int = 800) -> str:
@@ -177,24 +192,6 @@ def run_metrics(report: Dict[str, Any], events_text: str) -> Dict[str, Any]:
     }
 
 
-def read_max_cost() -> Optional[float]:
-    """Read BLYTE_EVAL_MAX_COST from the environment, rejecting non-positive values.
-
-    Returns the float value in USD if set, or None if unset or empty.
-    Raises ValueError if the value is not a valid float or is <= 0.
-    """
-    raw = os.environ.get("BLYTE_EVAL_MAX_COST")
-    if raw is None:
-        return None
-    raw = raw.strip()
-    if not raw:
-        return None
-    val = float(raw)
-    if val <= 0:
-        raise ValueError(f"BLYTE_EVAL_MAX_COST must be positive, got {val}")
-    return val
-
-
 get_eval_max_cost = read_max_cost
 
 
@@ -202,8 +199,6 @@ class BlyteNativeDriver(AgentDriver):
     """Runs a whole task through the native blyte harness in one call."""
 
     harness_name: str = "blyte"
-    # Every tool call is a `docker exec` into the task container; the model never gets a host
-    # shell, so it cannot reach the Docker daemon or the held-out tests.
     provides_isolated_execution: bool = True
 
     def __init__(
@@ -218,10 +213,11 @@ class BlyteNativeDriver(AgentDriver):
             raise BlyteNativeDriverError(
                 f"context must be one of {CONTEXTS}, got {context!r}"
             )
-        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+        if not _has_blyte_credentials():
             raise BlyteNativeDriverError(
-                "GEMINI_API_KEY (or GOOGLE_API_KEY) must be set: the native harness calls the "
-                "model API directly. Failing now, before any arm has run."
+                "No blyte model credentials found: set GEMINI_API_KEY, GOOGLE_API_KEY, "
+                "GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_CLOUD_PROJECT, or configure "
+                "~/.config/blyte/env."
             )
         self.model = model
         self.context = context

@@ -220,6 +220,9 @@ def test_requires_a_gemini_key_before_any_run(
 ) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
     stub = _make_stub(tmp_path, _report())
     with pytest.raises(BlyteNativeDriverError, match="GEMINI_API_KEY"):
         _driver(tmp_path, stub)
